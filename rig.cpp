@@ -7,6 +7,7 @@
 #include "components/graphics_view.h"
 #include "ysfx.h"
 #include "BinaryData.h"
+#include <cstring>
 #if JUCE_LINUX
 #include <unistd.h>
 #include <sys/wait.h>
@@ -60,6 +61,72 @@ static juce::File extractBundledJsfx()
 }
 
 //==============================================================================
+// Drum beats for the click. One char per 16th: '.' rest, 'o' ghost, 'x' hit,
+// 'X' accent. Rows: kick, snare, hat, open hat, ride, crash, tom 1-3; nullptr
+// = silent. Every row of a beat is the same length (16 = one bar, 32 = two).
+struct BeatPattern {
+    const char *name;
+    const char *rows[9];
+};
+#define BAR2(a, b) a b
+static const BeatPattern kBeats[] = {
+    {"4 Floor", {"x...x...x...x...", "....x.......x...", "x.x.x.x.x.x.x.x.", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"Boots & Cats", {"x.......x.......", "....x.......x...", "..x...x...x...x.", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"Rock", {"x.........x.....", "....x.......x...", "x.x.x.x.x.x.x.x.", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"Rock + Fill",
+     {BAR2("x.........x.....", "x.........x....."), BAR2("....X.......X...", "....X..........."),
+      BAR2("..x.x.x.x.x.x.x.", "x.x.x.x.x.x....."), nullptr, nullptr, BAR2("x...............", "................"),
+      BAR2("................", "........XxXx...."), BAR2("................", "............Xx.."),
+      BAR2("................", "..............XX")}},
+    {"Halftime", {"x...............", "........x.......", "x...x...x...x...", nullptr, nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"Metal Rock",
+     {BAR2("x.x.....x.x.x...", "x.x.....x.x....."), BAR2("....X.......X...", "....X.......X..."),
+      BAR2("..x.x.x.x.x.x.x.", "x.x.x.x.x.x.x.x."), nullptr, nullptr, BAR2("x...............", "................"),
+      nullptr, nullptr, nullptr}},
+    {"Gallop",
+     {BAR2("x.xxx.xxx.xxx.xx", "x.xxx.xxx.xxx.xx"), BAR2("....X.......X...", "....X.......X..."),
+      BAR2("..x.x.x.x.x.x.x.", "x.x.x.x.x.x.x.x."), nullptr, nullptr, BAR2("x...............", "................"),
+      nullptr, nullptr, nullptr}},
+    {"Double Kick",
+     {BAR2("xxxxxxxxxxxxxxxx", "xxxxxxxxxxxxxxxx"), BAR2("....X.......X...", "....X.......X..."), nullptr, nullptr,
+      BAR2("....x...x...x...", "x...x...x...x..."), BAR2("X...............", "................"), nullptr, nullptr, nullptr}},
+    {"Thrash",
+     {BAR2("x...x...x...x...", "x...x...x...x..."), BAR2("..X...X...X...X.", "..X...X...X...X."), nullptr, nullptr,
+      BAR2("..x.x.x.x.x.x.x.", "x.x.x.x.x.x.x.x."), BAR2("X...............", "................"), nullptr, nullptr, nullptr}},
+    {"D-Beat",
+     {"x.x...x.x.x...x.", "....X.......X...", nullptr, "x.x.x.x.x.x.x.x.", nullptr, nullptr, nullptr, nullptr, nullptr}},
+    {"Skate Punk",
+     {BAR2("x...xx..x...xx..", "x...xx..x...xx.."), BAR2("..X...X...X...X.", "..X...X...X...X."), nullptr, nullptr,
+      BAR2("..x.x.x.x.x.x.x.", "x.x.x.x.x.x.x.x."), BAR2("X...............", "................"), nullptr, nullptr, nullptr}},
+    {"Blast",
+     {BAR2("x.x.x.x.x.x.x.x.", "x.x.x.x.x.x.x.x."), BAR2(".x.x.x.x.x.x.x.x", ".x.x.x.x.x.x.x.x"), nullptr, nullptr,
+      BAR2("..x.x.x.x.x.x.x.", "x.x.x.x.x.x.x.x."), BAR2("X...............", "................"), nullptr, nullptr, nullptr}},
+    {"Breakdown",
+     {BAR2("x..x..x...x..x..", "x..x..x...xx.x.x"), BAR2("........X.......", "........X......."), nullptr,
+      BAR2("x...x...x...x...", "x...x...x...x..."), nullptr, BAR2("X...............", "................"), nullptr, nullptr, nullptr}},
+};
+#undef BAR2
+static constexpr int kNumBeats = (int)(sizeof(kBeats) / sizeof(kBeats[0]));
+
+static int beatLength(const BeatPattern &b)
+{
+    for (auto *r : b.rows)
+        if (r)
+            return (int)std::strlen(r);
+    return 16;
+}
+
+static float stepGain(char c)
+{
+    switch (c) {
+    case 'o': return 0.35f;
+    case 'x': return 0.75f;
+    case 'X': return 1.0f;
+    default: return 0.0f;
+    }
+}
+
+//==============================================================================
 RigProcessor::RigProcessor()
     : AudioProcessor(BusesProperties()
                      .withInput("Input", juce::AudioChannelSet::stereo(), true)
@@ -83,6 +150,7 @@ RigProcessor::RigProcessor()
     m_master.loadJsfxFile(m_lmsDir.getChildFile("lms_mega_increasinator.jsfx").getFullPathName(), nullptr, false, false);
     if (!m_ampPaths.isEmpty())
         loadAmp(0);
+    loadKit();
     m_surface = std::make_unique<ControlSurface>(*this);
 }
 
@@ -206,6 +274,7 @@ juce::var RigProcessor::settingsNow() const
     o->setProperty("masterOn", masterOn.load());
     o->setProperty("clickOn", clickOn.load());
     o->setProperty("bpm", clickBpm.load());
+    o->setProperty("beat", beatNames()[juce::jlimit(0, beatNames().size() - 1, clickBeat.load())]);
     auto *cab = new juce::DynamicObject();
     for (int k = 0; k < numCabKeys; ++k)
         cab->setProperty(kCabSliderNames[k], m_cab[(size_t)k]);
@@ -235,6 +304,7 @@ std::vector<RigProcessor::Idea> RigProcessor::ideas(const juce::String &ampFile)
         idea.ampFile = s["ampFile"].toString();
         idea.ampName = s["ampName"].toString();
         idea.bpm = (double)s["bpm"];
+        idea.beat = s["beat"].toString();
         if (ampFile.isNotEmpty() && idea.ampFile != ampFile)
             continue;
         if (!idea.take.existsAsFile())
@@ -490,6 +560,28 @@ bool RigProcessor::openInReaper(const Idea &idea, juce::String &error)
 }
 
 //==============================================================================
+bool RigProcessor::loadIdea(const Idea &idea)
+{
+    juce::var v = juce::JSON::parse(idea.json);
+    juce::MemoryBlock state;
+    if (!v.isObject() || !state.fromBase64Encoding(v["state"].toString()) || state.isEmpty())
+        return false;
+    applyState(state.getData(), (int)state.getSize(), false);
+    setClickFromIdea(idea);
+    return true;
+}
+
+void RigProcessor::setClickFromIdea(const Idea &idea)
+{
+    if (idea.bpm > 0)
+        clickBpm = idea.bpm;
+    if (idea.beat.isNotEmpty()) {
+        const int i = beatNames().indexOf(idea.beat);
+        if (i >= 0)
+            clickBeat = i;
+    }
+}
+
 bool RigProcessor::playIdea(const Idea &idea)
 {
     stopIdea();
@@ -504,6 +596,7 @@ bool RigProcessor::playIdea(const Idea &idea)
     r->read(&buf->audio, 0, (int)r->lengthInSamples, 0, true, true);
     if (r->numChannels == 1)
         buf->audio.copyFrom(1, 0, buf->audio, 0, 0, buf->audio.getNumSamples());
+    setClickFromIdea(idea);
     m_playPos = 0.0;
     {
         const juce::SpinLock::ScopedLockType lock(m_playLock);
@@ -543,6 +636,81 @@ juce::Optional<juce::AudioPlayHead::PositionInfo> RigProcessor::StubPlayHead::ge
     p.setTimeSignature(TimeSignature{4, 4});
     p.setIsPlaying(false);
     return p;
+}
+
+//==============================================================================
+juce::File RigProcessor::kitsDir()
+{
+    return juce::File::getSpecialLocation(juce::File::userApplicationDataDirectory).getChildFile("LMS Rig").getChildFile("kits");
+}
+
+// A kit is a folder of WAVs named <voice>_<n>.wav: kick, snare, hat, openhat,
+// ride, crash, tom1, tom2, tom3. Several takes of one voice round-robin.
+// The first folder (by name) that has any of them is the kit.
+void RigProcessor::loadKit()
+{
+    static const char *const names[numDrumVoices] = {"kick", "snare", "hat", "openhat", "ride", "crash", "tom1", "tom2", "tom3"};
+    juce::AudioFormatManager fm;
+    fm.registerBasicFormats();
+    auto dirs = kitsDir().findChildFiles(juce::File::findDirectories, false);
+    dirs.sort();
+    for (auto &dir : dirs) {
+        auto files = dir.findChildFiles(juce::File::findFiles, false, "*.wav");
+        files.sort();
+        bool any = false;
+        for (auto &f : files) {
+            const juce::String voice = f.getFileNameWithoutExtension().upToLastOccurrenceOf("_", false, false).toLowerCase();
+            int v = 0;
+            while (v < numDrumVoices && voice != names[v])
+                ++v;
+            if (v == numDrumVoices)
+                continue;
+            std::unique_ptr<juce::AudioFormatReader> r(fm.createReaderFor(f));
+            if (!r || r->lengthInSamples <= 0 || r->lengthInSamples > (int64_t)(r->sampleRate * 10))
+                continue;
+            DrumSample ds;
+            ds.rate = r->sampleRate;
+            const int len = (int)r->lengthInSamples;
+            ds.audio.setSize(2, len + 1);  // +1: the interpolator reads one past
+            ds.audio.clear();
+            r->read(&ds.audio, 0, len, 0, true, true);
+            if (r->numChannels == 1)
+                ds.audio.copyFrom(1, 0, ds.audio, 0, 0, len);
+            m_kit[(size_t)v].push_back(std::move(ds));
+            any = true;
+        }
+        if (any) {
+            m_kitName = dir.getFileName();
+            return;
+        }
+    }
+}
+
+juce::StringArray RigProcessor::beatNames() const
+{
+    juce::StringArray out{"Click"};
+    if (m_kitName.isNotEmpty())
+        for (auto &b : kBeats)
+            out.add(b.name);
+    return out;
+}
+
+void RigProcessor::triggerDrum(int voice, float gain)
+{
+    auto &takes = m_kit[(size_t)voice];
+    if (takes.empty())
+        return;
+    if (voice == dHat)  // the closed hat chokes the open one
+        for (auto &h : m_hits[dOpenHat])
+            if (h.s)
+                h.fadeStep = (float)(1.0 / (0.008 * m_rate));
+    auto &h = m_hits[(size_t)voice][(size_t)m_hitNext[(size_t)voice]];
+    m_hitNext[(size_t)voice] ^= 1;
+    h.s = &takes[(size_t)(m_rr[(size_t)voice]++ % (int)takes.size())];
+    h.pos = 0;
+    h.gain = gain;
+    h.fade = 1;
+    h.fadeStep = 0;
 }
 
 //==============================================================================
@@ -705,12 +873,14 @@ void RigProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBuff
 
     // ---- after the tap: things you hear but never record ----
     // a take playing back
+    bool takeStarted = false;  // its first sample is in this block: the click restarts on it
     if (m_playBuf.load() != nullptr) {
         const juce::SpinLock::ScopedTryLockType lock(m_playLock);
         if (PlayBuf *pb = lock.isLocked() ? m_playBuf.load() : nullptr) {
             const double step = pb->rate / m_rate;
             const int len = pb->audio.getNumSamples();
             double pos = m_playPos.load();
+            takeStarted = pos == 0.0;
             const int chans = juce::jmin(2, buffer.getNumChannels());
             for (int i = 0; i < n && pos < len - 1; ++i, pos += step) {
                 const int i0 = (int)pos;
@@ -726,34 +896,65 @@ void RigProcessor::processBlock(juce::AudioBuffer<float> &buffer, juce::MidiBuff
         }
     }
 
-    // the click: a short sine ping, higher on the one
+    // the click: a short sine ping, higher on the one, or a drum beat from the kit
     const bool click = clickOn.load();
-    if (click || m_clickEnv > 1e-4) {
-        if ((click && !m_clickWasOn) || (rec && m_clickResync.exchange(false))) {
-            m_clickCountdown = 0;
-            m_clickBeat = 0;
-        }
-        const double beat = 60.0 / juce::jlimit(20.0, 400.0, clickBpm.load()) * m_rate;
-        const double decay = std::exp(-1.0 / (0.030 * m_rate));
-        const float level = clickLevel.load() * 0.5f;
-        const int chans = juce::jmin(2, buffer.getNumChannels());
-        for (int i = 0; i < n; ++i) {
-            if (click) {
-                m_clickCountdown -= 1;
-                if (m_clickCountdown <= 0) {
-                    m_clickCountdown += beat;
-                    m_clickHz = (m_clickBeat % 4 == 0) ? 1760.0 : 1174.7;
-                    m_clickBeat += 1;
+    const int beatSel = m_kitName.isNotEmpty() ? juce::jlimit(0, kNumBeats, clickBeat.load()) : 0;
+    const BeatPattern *pat = beatSel > 0 ? &kBeats[beatSel - 1] : nullptr;
+    const int chans = juce::jmin(2, buffer.getNumChannels());
+    const float level = clickLevel.load() * 0.5f;
+    if ((click && !m_clickWasOn) || (rec && m_clickResync.exchange(false)) || takeStarted) {
+        m_clickCountdown = 0;
+        m_clickStep = 0;
+    }
+    const double sixteenth = 60.0 / juce::jlimit(20.0, 400.0, clickBpm.load()) * m_rate / 4.0;
+    const double decay = std::exp(-1.0 / (0.030 * m_rate));
+    const float drumLevel = level * 1.4f;
+    for (int i = 0; i < n; ++i) {
+        if (click) {
+            m_clickCountdown -= 1;
+            if (m_clickCountdown <= 0) {
+                m_clickCountdown += sixteenth;
+                if (pat) {
+                    const int len = beatLength(*pat);
+                    const int st = m_clickStep % len;
+                    for (int v = 0; v < numDrumVoices; ++v)
+                        if (const char *row = pat->rows[v])
+                            if (float g = stepGain(row[st]); g > 0)
+                                triggerDrum(v, g);
+                } else if (m_clickStep % 4 == 0) {
+                    m_clickHz = (m_clickStep % 16 == 0) ? 1760.0 : 1174.7;
                     m_clickEnv = 1.0;
                     m_clickPhase = 0;
                 }
+                m_clickStep = (m_clickStep + 1) % 32;  // 32 = every beat's length divides it
             }
-            if (m_clickEnv > 1e-4) {
-                const float v = (float)(std::sin(m_clickPhase) * m_clickEnv) * level;
-                m_clickPhase += 2.0 * juce::MathConstants<double>::pi * m_clickHz / m_rate;
-                m_clickEnv *= decay;
-                for (int ch = 0; ch < chans; ++ch)
-                    buffer.addSample(ch, i, v);
+        }
+        if (m_clickEnv > 1e-4) {
+            const float v = (float)(std::sin(m_clickPhase) * m_clickEnv) * level;
+            m_clickPhase += 2.0 * juce::MathConstants<double>::pi * m_clickHz / m_rate;
+            m_clickEnv *= decay;
+            for (int ch = 0; ch < chans; ++ch)
+                buffer.addSample(ch, i, v);
+        }
+        // the drum hits, sample-accurate; they ring out after the click stops
+        for (auto &voice : m_hits) {
+            for (auto &h : voice) {
+                if (!h.s)
+                    continue;
+                const int i0 = (int)h.pos;
+                if (i0 >= h.s->audio.getNumSamples() - 1 || h.fade <= 0) {
+                    h.s = nullptr;
+                    continue;
+                }
+                const float fr = (float)(h.pos - i0);
+                const float g = h.gain * h.fade * drumLevel;
+                const float *l = h.s->audio.getReadPointer(0);
+                const float *r = h.s->audio.getReadPointer(1);
+                buffer.addSample(0, i, (l[i0] + fr * (l[i0 + 1] - l[i0])) * g);
+                if (chans > 1)
+                    buffer.addSample(1, i, (r[i0] + fr * (r[i0 + 1] - r[i0])) * g);
+                h.pos += h.s->rate / m_rate;
+                h.fade -= h.fadeStep;
             }
         }
     }
@@ -823,15 +1024,22 @@ void RigProcessor::getStateInformation(juce::MemoryBlock &dest)
 
 void RigProcessor::setStateInformation(const void *data, int size)
 {
+    applyState(data, size, true);
+}
+
+void RigProcessor::applyState(const void *data, int size, bool viewToo)
+{
     juce::ValueTree root = juce::ValueTree::readFromData(data, (size_t)size);
     if (!root.hasType("lmsrig"))
         return;
-    hideInactivePedals = root.getProperty("hideInactive", false);
-    classicView = root.getProperty("classicView", false);
-    ideasAllHeads = root.getProperty("ideasAllHeads", false);
-    if (m_surface)
-        m_surface->setState(root.getChildWithName("surface"));
-    tab = juce::jlimit(0, 2, (int)root.getProperty("tab", 0));
+    if (viewToo) {
+        hideInactivePedals = root.getProperty("hideInactive", false);
+        classicView = root.getProperty("classicView", false);
+        ideasAllHeads = root.getProperty("ideasAllHeads", false);
+        if (m_surface)
+            m_surface->setState(root.getChildWithName("surface"));
+        tab = juce::jlimit(0, 2, (int)root.getProperty("tab", 0));
+    }
 
     juce::MemoryBlock pedalState;
     if (pedalState.fromBase64Encoding(root.getChildWithName("pedals").getProperty("data").toString()))
@@ -1151,6 +1359,20 @@ public:
             updateRec();
         };
         m_ideaBox.setTextWhenNothingSelected("pick an idea");
+        m_ideaBox.onChange = [this] {
+            int i = m_ideaBox.getSelectedItemIndex();
+            if (i < 0 || i >= (int)m_ideas.size())
+                return;
+            const auto idea = m_ideas[(size_t)i];
+            if (m_proc.loadIdea(idea))
+                m_recInfo.setText("loaded the rig from Idea " + idea.stamp, juce::dontSendNotification);
+            else
+                m_recInfo.setText("Idea " + idea.stamp + " has no saved rig", juce::dontSendNotification);
+            m_recInfoHold = juce::Time::currentTimeMillis() + 4000;
+            syncClick();
+            refreshAll();
+            selectIdea(idea.stamp);  // the head may have changed and refiltered the list
+        };
         m_play.setClickingTogglesState(true);
         m_play.setColour(juce::TextButton::buttonOnColourId, kStripAccent);
         m_play.onClick = [this] {
@@ -1158,6 +1380,7 @@ public:
                 int i = m_ideaBox.getSelectedItemIndex();
                 if (i < 0 || i >= (int)m_ideas.size() || !m_proc.playIdea(m_ideas[(size_t)i]))
                     m_play.setToggleState(false, juce::dontSendNotification);
+                syncClick();  // the take's tempo and beat
             } else {
                 m_proc.stopIdea();
             }
@@ -1193,6 +1416,11 @@ public:
         m_clickLevel.setValue(m_proc.clickLevel, juce::dontSendNotification);
         m_clickLevel.setColour(juce::Slider::rotarySliderFillColourId, kMasterAccent);
         m_clickLevel.onValueChange = [this] { m_proc.clickLevel = (float)m_clickLevel.getValue(); };
+        m_beatBox.addItemList(m_proc.beatNames(), 1);
+        m_beatBox.setSelectedItemIndex(juce::jlimit(0, m_beatBox.getNumItems() - 1, m_proc.clickBeat.load()), juce::dontSendNotification);
+        m_beatBox.setTooltip(m_proc.kitName().isNotEmpty() ? "kit: " + m_proc.kitName()
+                                                            : "no drum kit: put WAVs in " + RigProcessor::kitsDir().getFullPathName() + "/<kit>/");
+        m_beatBox.onChange = [this] { m_proc.clickBeat = m_beatBox.getSelectedItemIndex(); };
 
         refreshIdeas();
         updateRec();
@@ -1200,7 +1428,7 @@ public:
         m_content.addAndMakeVisible(m_inMeter);
         for (auto *c : std::initializer_list<juce::Component *>{&m_typeA, &m_typeB, &m_match, &m_cabOn, &m_classic,
                                                                   &m_rec, &m_recFolder, &m_ideaBox, &m_ideasAll, &m_play, &m_reaper,
-                                                                  &m_clickOn, &m_bpm, &m_clickLevel})
+                                                                  &m_clickOn, &m_beatBox, &m_bpm, &m_clickLevel})
             m_content.addAndMakeVisible(c);
 
         layoutContent();
@@ -1216,6 +1444,32 @@ public:
         setSize(juce::roundToInt(kWidth * scale), juce::roundToInt(kHeight * scale));
 
         startTimerHz(15);
+        setWantsKeyboardFocus(true);
+        juce::MessageManager::callAsync([sp = juce::Component::SafePointer<RigEditor>(this)] {
+            if (sp && sp->isShowing())
+                sp->grabKeyboardFocus();
+        });
+    }
+
+    // space: stop a recording, else play/stop the picked idea. r: record.
+    // Keys reach here from any control that doesn't use them; a classic-view
+    // JSFX with focus keeps letters for itself (space still comes through).
+    bool keyPressed(const juce::KeyPress &key) override
+    {
+        if (key.getModifiers().isAnyModifierKeyDown())
+            return false;
+        if (key == juce::KeyPress::spaceKey) {
+            if (m_proc.isRecording())
+                m_rec.setToggleState(false, juce::sendNotificationSync);
+            else
+                m_play.setToggleState(!m_play.getToggleState(), juce::sendNotificationSync);
+            return true;
+        }
+        if (key.getTextCharacter() == 'r' || key.getTextCharacter() == 'R') {
+            m_rec.setToggleState(!m_rec.getToggleState(), juce::sendNotificationSync);
+            return true;
+        }
+        return false;
     }
 
     ~RigEditor() override
@@ -1352,7 +1606,9 @@ private:
         m_play.setBounds(x0 + w - 144, kHeight - 146, 44, 32);
         m_reaper.setBounds(x0 + w - 96, kHeight - 146, 96, 32);
         m_clickOn.setBounds(x0, kHeight - 108, 84, 30);
-        m_bpm.setBounds(x0 + 90, kHeight - 108, w - 90 - 50, 30);
+        const int beatW = (w - 90 - 50) / 2;
+        m_beatBox.setBounds(x0 + 90, kHeight - 108, beatW - 6, 30);
+        m_bpm.setBounds(x0 + 90 + beatW, kHeight - 108, w - 90 - 50 - beatW, 30);
         m_clickLevel.setBounds(x0 + w - 44, kHeight - 112, 40, 40);
 
         m_classic.setBounds(x0 + w / 2 - 70, kHeight - 50, 140, 30);
@@ -1382,6 +1638,20 @@ private:
         if (!m_ideas.empty())
             m_ideaBox.setSelectedItemIndex(juce::jlimit(0, (int)m_ideas.size() - 1, keep < 0 ? 0 : keep), juce::dontSendNotification);
         juce::ignoreUnused(head);
+    }
+
+    void syncClick()
+    {
+        m_bpm.setValue(m_proc.clickBpm, juce::dontSendNotification);
+        m_beatBox.setSelectedItemIndex(juce::jlimit(0, m_beatBox.getNumItems() - 1, m_proc.clickBeat.load()), juce::dontSendNotification);
+    }
+
+    void selectIdea(const juce::String &stamp)
+    {
+        refreshIdeas();
+        for (size_t i = 0; i < m_ideas.size(); ++i)
+            if (m_ideas[i].stamp == stamp)
+                m_ideaBox.setSelectedItemIndex((int)i, juce::dontSendNotification);
     }
 
     juce::String m_ampFileNow() const
@@ -1550,6 +1820,7 @@ private:
     juce::TextButton m_rec, m_recFolder, m_play, m_reaper, m_ideasAll;
     rigui::ClickCombo m_ideaBox;
     juce::ToggleButton m_clickOn;
+    rigui::ClickCombo m_beatBox;
     juce::Slider m_bpm, m_clickLevel;
     std::vector<RigProcessor::Idea> m_ideas;
     bool m_wasRecording = false;

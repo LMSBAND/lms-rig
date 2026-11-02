@@ -67,6 +67,7 @@ public:
     struct Idea {
         juce::File json, take, di;
         juce::String stamp, ampFile, ampName;
+        juce::String beat;  // "" on takes from before the beats existed
         double seconds = 0, bpm = 0;
         int64_t time = 0;
     };
@@ -77,17 +78,30 @@ public:
     // with; project tempo = the click. Then REAPER opens it.
     bool openInReaper(const Idea &idea, juce::String &error);
 
-    // play a take back, mixed into the output after the chain (never recorded)
+    // dial the rig back to what the take was played through: every stage's
+    // knobs, the head, the cab, the click's tempo and beat. View prefs stay.
+    bool loadIdea(const Idea &idea);
+    void setClickFromIdea(const Idea &idea);  // just the tempo and beat
+
+    // play a take back, mixed into the output after the chain (never recorded);
+    // the click restarts on the one with it, as it does for a recording
+
     bool playIdea(const Idea &idea);
     void stopIdea();
     bool isPlaying() const { return m_playBuf.load() != nullptr; }
     double playSeconds() const;
     double playLength() const;
 
-    // metronome, mixed into the output after the chain (never recorded)
+    // metronome, mixed into the output after the chain (never recorded).
+    // Beat 0 is the sine click; the rest are drum patterns played from the
+    // first kit folder in kitsDir() (kick_1.wav, snare_2.wav, ... see loadKit).
     std::atomic<bool> clickOn{false};
     std::atomic<double> clickBpm{120.0};
     std::atomic<float> clickLevel{0.5f};
+    std::atomic<int> clickBeat{0};
+    juce::StringArray beatNames() const;  // "Click" plus every pattern, if a kit loaded
+    juce::String kitName() const { return m_kitName; }
+    static juce::File kitsDir();
 
     // the hardware control surface (surface.h): opens the HEAD box's MIDI ports by name
     ControlSurface &surface() { return *m_surface; }
@@ -122,6 +136,8 @@ public:
     void setStateInformation(const void *data, int size) override;
 
 private:
+    void applyState(const void *data, int size, bool viewToo);
+
     struct StubPlayHead : juce::AudioPlayHead {
         int64_t samples = 0;
         double sampleRate = 48000;
@@ -167,7 +183,25 @@ private:
     std::atomic<double> m_playPos{0.0};
 
     double m_clickCountdown = 0, m_clickPhase = 0, m_clickEnv = 0, m_clickHz = 0;
-    int m_clickBeat = 0;
+    int m_clickStep = 0;  // 16ths since the one
+
+    // the drum kit: per voice, its round-robin takes (loaded once, never touched after)
+    enum DrumVoice { dKick, dSnare, dHat, dOpenHat, dRide, dCrash, dTom1, dTom2, dTom3, numDrumVoices };
+    struct DrumSample {
+        juce::AudioBuffer<float> audio;  // always stereo
+        double rate = 44100.0;
+    };
+    struct DrumHit {
+        const DrumSample *s = nullptr;
+        double pos = 0;
+        float gain = 0, fade = 1, fadeStep = 0;  // fadeStep > 0 = choked
+    };
+    std::array<std::vector<DrumSample>, numDrumVoices> m_kit;
+    std::array<std::array<DrumHit, 2>, numDrumVoices> m_hits{};  // two per voice so a retrigger lets the last ring out
+    std::array<int, numDrumVoices> m_rr{}, m_hitNext{};
+    juce::String m_kitName;
+    void loadKit();
+    void triggerDrum(int voice, float gain);
     bool m_clickWasOn = false;
     std::atomic<bool> m_clickResync{false};  // beat one on the take's first sample
 
