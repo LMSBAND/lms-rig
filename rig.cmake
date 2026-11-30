@@ -52,6 +52,60 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(lms_rig PUBLIC "JUCE_JACK=1")
 endif()
 
+# Without the EEL2 JIT (-DYSFX_PORTABLE=ON, as iOS requires) the JSFX are
+# translated to C++ here and linked in: aot/jsfx_dump writes out the bytecode
+# each one compiles to, aot/jsfx_gen.py turns that into a source file. The
+# interpreter is some five times slower than the JIT, the translation faster
+# than both.
+#
+# jsfx_dump runs on the build machine. When cross-compiling, generate on the
+# host first (target lms_rig_aot) and pass its directory as LMS_RIG_AOT_DIR.
+if(YSFX_PORTABLE)
+    set(LMS_RIG_AOT_DIR "${CMAKE_CURRENT_BINARY_DIR}/lms_rig_aot" CACHE PATH "Translated JSFX sources")
+    if(NOT CMAKE_CROSSCOMPILING)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        add_executable(jsfx_dump "${LMS_RIG_DIR}/aot/jsfx_dump.cpp")
+        target_link_libraries(jsfx_dump PRIVATE ysfx::ysfx)
+    endif()
+    set(LMS_RIG_AOT_SOURCES)
+    set(LMS_RIG_AOT_DECLS "")
+    set(LMS_RIG_AOT_CALLS "")
+    foreach(jsfx IN LISTS LMS_RIG_JSFX)
+        if(jsfx MATCHES "\\.jsfx$")
+            get_filename_component(name "${jsfx}" NAME_WE)
+            list(APPEND LMS_RIG_AOT_SOURCES "${LMS_RIG_AOT_DIR}/${name}.cpp")
+            string(APPEND LMS_RIG_AOT_DECLS "extern const ysfx_aot_module_t jsfx_aot_${name};\n")
+            string(APPEND LMS_RIG_AOT_CALLS "    ysfx_aot_register(&jsfx_aot_${name});\n")
+            if(NOT CMAKE_CROSSCOMPILING)
+                add_custom_command(
+                    OUTPUT "${LMS_RIG_AOT_DIR}/${name}.cpp"
+                    COMMAND jsfx_dump "${jsfx}" "${LMS_RIG_AOT_DIR}/${name}.ir"
+                    COMMAND Python3::Interpreter "${LMS_RIG_DIR}/aot/jsfx_gen.py" "${LMS_RIG_AOT_DIR}/${name}.ir" "${LMS_RIG_AOT_DIR}/${name}.cpp"
+                    DEPENDS jsfx_dump "${jsfx}" "${LMS_RIG_DIR}/jsfx/lms_core.jsfx-inc" "${LMS_RIG_DIR}/aot/jsfx_gen.py"
+                    VERBATIM)
+            endif()
+        endif()
+    endforeach()
+    file(MAKE_DIRECTORY "${LMS_RIG_AOT_DIR}")
+    file(WRITE "${CMAKE_CURRENT_BINARY_DIR}/lms_rig_aot_register.cpp"
+        "#include \"ysfx_aot.h\"\n${LMS_RIG_AOT_DECLS}void lms_rig_aot_register()\n{\n${LMS_RIG_AOT_CALLS}}\n")
+
+    if(NOT CMAKE_CROSSCOMPILING)
+        add_custom_target(lms_rig_aot DEPENDS ${LMS_RIG_AOT_SOURCES})
+    endif()
+
+    add_library(lms_rig_aot_code OBJECT ${LMS_RIG_AOT_SOURCES} "${CMAKE_CURRENT_BINARY_DIR}/lms_rig_aot_register.cpp")
+    set_target_properties(lms_rig_aot_code PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17)
+    target_include_directories(lms_rig_aot_code PRIVATE "${LMS_RIG_DIR}/aot" "${PROJECT_SOURCE_DIR}/include" "${PROJECT_SOURCE_DIR}/thirdparty/WDL/source")
+    target_compile_definitions(lms_rig_aot_code PRIVATE "EEL_TARGET_PORTABLE")
+    if(NOT MSVC)
+        # the same arithmetic as the interpreter, to the bit
+        target_compile_options(lms_rig_aot_code PRIVATE "-ffp-contract=off")
+    endif()
+    target_link_libraries(lms_rig PRIVATE lms_rig_aot_code)
+    target_compile_definitions(lms_rig PUBLIC "LMS_RIG_AOT=1")
+endif()
+
 target_include_directories(lms_rig
     PRIVATE
         "${PROJECT_SOURCE_DIR}/plugin"

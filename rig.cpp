@@ -126,6 +126,10 @@ static float stepGain(char c)
     }
 }
 
+#if defined(LMS_RIG_AOT)
+void lms_rig_aot_register();
+#endif
+
 //==============================================================================
 RigProcessor::RigProcessor()
     : AudioProcessor(BusesProperties()
@@ -133,6 +137,11 @@ RigProcessor::RigProcessor()
                      .withOutput("Output", juce::AudioChannelSet::stereo(), true))
 {
     m_cabSlider.fill(-1);
+
+#if defined(LMS_RIG_AOT)
+    // no JIT in this build: the JSFX run as the C++ they were translated to
+    lms_rig_aot_register();
+#endif
 
     // LMS_DIR=~/LMS runs the live repo copies instead of the bundled ones
     auto env = juce::SystemStats::getEnvironmentVariable("LMS_DIR", {});

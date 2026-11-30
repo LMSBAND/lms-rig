@@ -114,3 +114,662 @@ index 1be4955..3d3c2c8 100644
 +    }
 +    return true;
 +}
+diff --git a/cmake.ysfx.txt b/cmake.ysfx.txt
+index a6a4bae..49ca000 100644
+--- a/cmake.ysfx.txt
++++ b/cmake.ysfx.txt
+@@ -56,6 +56,8 @@ add_library(ysfx-private
+         "sources/ysfx_api_gfx_dummy.hpp"
+         "sources/ysfx_api_host_interaction_dummy.hpp"
+         "sources/ysfx_api_gfx_lice.hpp"
++        "sources/ysfx_aot.cpp"
++        "sources/ysfx_aot.hpp"
+         "sources/ysfx_eel_utils.cpp"
+         "sources/ysfx_eel_utils.hpp"
+         "sources/ysfx_preprocess.cpp"
+diff --git a/include/ysfx_aot.h b/include/ysfx_aot.h
+new file mode 100644
+index 0000000..84d37f6
+--- /dev/null
++++ b/include/ysfx_aot.h
+@@ -0,0 +1,62 @@
++// Ahead-of-time compiled JSFX.
++//
++// EEL2 without its JIT (YSFX_PORTABLE, the only option where generating code
++// at run time is forbidden, as on iOS) compiles a JSFX to bytecode and
++// interprets it. That bytecode can instead be translated to C++ at build time
++// and linked in. A translated module is bound to the VM's own variables, RAM
++// and functions when its JSFX is compiled, and then runs @init, @slider,
++// @block and @sample in place of the interpreter. @gfx and @serialize stay
++// interpreted, sharing the same VM.
++//
++// The translation is made from ysfx_aot_dump(): the bytecode with every
++// address made symbolic. A module carries the hash of the dump it came from;
++// if the JSFX compiles to anything else, it is left to the interpreter.
++
++#pragma once
++#if !defined(YSFX_INCLUDED_YSFX_AOT_H)
++#define YSFX_INCLUDED_YSFX_AOT_H
++
++#include "ysfx.h"
++#include <stdint.h>
++#include <stddef.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// what translated code runs on
++typedef struct ysfx_aot_inst_s {
++    double **v;         // VM variables
++    double *c;          // cells private to the code: function parameters and locals
++    const uintptr_t *x; // operands taken from the VM as they are: functions, their contexts, work tables
++    double **ram;       // VM memory blocks
++} ysfx_aot_inst_t;
++
++typedef void (*ysfx_aot_code_t)(ysfx_aot_inst_t *);
++
++typedef struct ysfx_aot_module_s {
++    const char *name; // file name of the JSFX
++    uint64_t hash;    // of the dump it was translated from
++    uint32_t num_vars, num_cells, num_raw;
++    uint32_t num_init;
++    const ysfx_aot_code_t *init; // one per @init, imports first; null where there is no code
++    ysfx_aot_code_t slider, block, sample;
++} ysfx_aot_module_t;
++
++// Make a module available to every ysfx_compile() that follows.
++// The module must outlive them.
++YSFX_API void ysfx_aot_register(const ysfx_aot_module_t *mod);
++
++// The bytecode of a compiled JSFX as text, or null if there is none to give
++// (not compiled, or EEL2 built with its JIT). Free with ysfx_aot_free().
++YSFX_API char *ysfx_aot_dump(ysfx_t *fx, uint64_t *hash);
++YSFX_API void ysfx_aot_free(char *text);
++
++// Whether the compiled JSFX is running a translated module.
++YSFX_API bool ysfx_aot_active(ysfx_t *fx);
++
++#ifdef __cplusplus
++} // extern "C"
++#endif
++
++#endif // !defined(YSFX_INCLUDED_YSFX_AOT_H)
+diff --git a/sources/ysfx.cpp b/sources/ysfx.cpp
+index 740d1dd..18b6778 100644
+--- a/sources/ysfx.cpp
++++ b/sources/ysfx.cpp
+@@ -535,6 +535,8 @@ bool ysfx_compile(ysfx_t *fx, uint32_t compileopts)
+     ///
+     ysfx_eel_string_context_update_named_vars(fx->string_ctx.get(), vm);
+ 
++    ysfx_aot_bind(fx);
++
+     fail_guard.disarm();
+     return true;
+ }
+@@ -1306,7 +1308,12 @@ void ysfx_init(ysfx_t *fx)
+     {
+         // TODO: @init should never run concurrently with any other thread
+         if (!no_init) {
+-            NSEEL_code_execute(fx->code.init[i].get());
++            if (ysfx_aot_state_t *aot = fx->code.aot.get()) {
++                if (ysfx_aot_code_t code = aot->mod->init[i])
++                    code(&aot->inst);
++            }
++            else
++                NSEEL_code_execute(fx->code.init[i].get());
+         }
+     };
+ 
+@@ -1529,25 +1536,38 @@ void ysfx_process_generic(ysfx_t *fx, const Real *const *ins, Real *const *outs,
+         *fx->var.samplesblock = (EEL_F)num_frames;
+         *fx->var.num_ch = (EEL_F)num_ins;
+ 
++        // translated code runs in place of the interpreter
++        ysfx_aot_state_t *aot = fx->code.aot.get();
++
+         // compute @slider if needed
+         if (fx->must_compute_slider) {
+             // TODO: slider must never run concurrently with @sample or @block
+-            NSEEL_code_execute(fx->code.slider.get());
++            if (!aot)
++                NSEEL_code_execute(fx->code.slider.get());
++            else if (aot->mod->slider)
++                aot->mod->slider(&aot->inst);
+             fx->must_compute_slider = false;
+         }
+ 
+         // compute @block
+-        NSEEL_code_execute(fx->code.block.get());
++        if (!aot)
++            NSEEL_code_execute(fx->code.block.get());
++        else if (aot->mod->block)
++            aot->mod->block(&aot->inst);
+ 
+         // compute @sample, once per frame
+         if (fx->code.sample) {
+             EEL_F **spl = fx->var.spl;
++            const ysfx_aot_code_t sample = aot ? aot->mod->sample : nullptr;
+             for (uint32_t i = 0; i < num_frames; ++i) {
+                 for (uint32_t ch = 0; ch < num_ins; ++ch)
+                     *spl[ch] = (EEL_F)ins[ch][i] + denorm_value;
+                 for (uint32_t ch = num_ins; ch < num_code_ins; ++ch)
+                     *spl[ch] = denorm_value;
+-                NSEEL_code_execute(fx->code.sample.get());
++                if (sample)
++                    sample(&aot->inst);
++                else if (!aot)
++                    NSEEL_code_execute(fx->code.sample.get());
+                 for (uint32_t ch = 0; ch < num_outs; ++ch)
+                     outs[ch][i] = (Real)*spl[ch];
+             }
+diff --git a/sources/ysfx.hpp b/sources/ysfx.hpp
+index a7f2a24..70bcdb1 100644
+--- a/sources/ysfx.hpp
++++ b/sources/ysfx.hpp
+@@ -17,6 +17,7 @@
+ 
+ #pragma once
+ #include "ysfx.h"
++#include "ysfx_aot.hpp"
+ #include "ysfx_midi.hpp"
+ #include "ysfx_parse.hpp"
+ #include "ysfx_api_eel.hpp"
+@@ -96,6 +97,8 @@ struct ysfx_s {
+         NSEEL_CODEHANDLE_u sample;
+         NSEEL_CODEHANDLE_u gfx;
+         NSEEL_CODEHANDLE_u serialize;
++        // translated code running in place of init, slider, block and sample
++        std::unique_ptr<ysfx_aot_state_t> aot;
+     } code;
+ 
+     // VM variables
+diff --git a/sources/ysfx_aot.cpp b/sources/ysfx_aot.cpp
+new file mode 100644
+index 0000000..633a781
+--- /dev/null
++++ b/sources/ysfx_aot.cpp
+@@ -0,0 +1,458 @@
++// Ahead-of-time compiled JSFX: see ysfx_aot.h.
++
++#include "ysfx_aot.hpp"
++#include "ysfx.hpp"
++#include "ysfx_config.hpp"
++#include "ysfx_utils.hpp"
++#include <cinttypes>
++#include <cmath>
++#include <cstdarg>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <mutex>
++#include <string>
++#include <unordered_map>
++#include <vector>
++
++static std::mutex s_modules_mutex;
++static std::vector<const ysfx_aot_module_t *> s_modules;
++
++void ysfx_aot_register(const ysfx_aot_module_t *mod)
++{
++    std::lock_guard<std::mutex> lock{s_modules_mutex};
++    for (const ysfx_aot_module_t *&m : s_modules) {
++        if (!strcmp(m->name, mod->name)) {
++            m = mod;
++            return;
++        }
++    }
++    s_modules.push_back(mod);
++}
++
++void ysfx_aot_free(char *text)
++{
++    free(text);
++}
++
++bool ysfx_aot_active(ysfx_t *fx)
++{
++    return fx->code.aot != nullptr;
++}
++
++#if !defined(EEL_TARGET_PORTABLE)
++
++char *ysfx_aot_dump(ysfx_t *, uint64_t *)
++{
++    return nullptr;
++}
++
++void ysfx_aot_bind(ysfx_t *)
++{
++}
++
++#else
++
++#include "WDL/eel2/ns-eel-int.h"
++
++// The instruction set of WDL/eel2/glue_port.h. That header only works inside
++// nseel-compiler.c, so the order is repeated here and must follow it.
++namespace {
++#define YSFX_AOT_OPS(X) \
++    X(NOP) X(RET) X(JMP_NC) X(JMP_IF_P1_Z) X(JMP_IF_P1_NZ) \
++    X(MOV_FPTOP_DV) X(MOV_P1_DV) X(MOV_P2_DV) X(MOV_P3_DV) X(_RESET_WTP) \
++    X(PUSH_P1) X(PUSH_P1PTR_AS_VALUE) X(POP_P1) X(POP_P2) X(POP_P3) X(POP_VALUE_TO_ADDR) \
++    X(MOVE_STACK) X(STORE_P1_TO_STACK_AT_OFFS) X(MOVE_STACKPTR_TO_P1) X(MOVE_STACKPTR_TO_P2) X(MOVE_STACKPTR_TO_P3) \
++    X(SET_P2_FROM_P1) X(SET_P3_FROM_P1) X(COPY_VALUE_AT_P1_TO_ADDR) X(SET_P1_FROM_WTP) X(SET_P2_FROM_WTP) X(SET_P3_FROM_WTP) \
++    X(POP_FPSTACK_TO_PTR) X(POP_FPSTACK_TOSTACK) \
++    X(PUSH_VAL_AT_P1_TO_FPSTACK) X(PUSH_VAL_AT_P2_TO_FPSTACK) X(PUSH_VAL_AT_P3_TO_FPSTACK) X(POP_FPSTACK_TO_WTP) X(SET_P1_Z) X(SET_P1_NZ) \
++    X(LOOP_LOADCNT) X(LOOP_END) X(WHILE_SETUP) X(WHILE_BEGIN) X(WHILE_END) X(WHILE_CHECK_RV) \
++    X(BNOT) X(EQUAL) X(EQUAL_EXACT) X(NOTEQUAL) X(NOTEQUAL_EXACT) X(ABOVE) X(BELOWEQ) \
++    X(ADD) X(SUB) X(MUL) X(DIV) X(AND) X(OR) X(OR0) X(XOR) \
++    X(ADD_OP) X(SUB_OP) X(ADD_OP_FAST) X(SUB_OP_FAST) X(MUL_OP) X(DIV_OP) X(MUL_OP_FAST) X(DIV_OP_FAST) X(AND_OP) X(OR_OP) X(XOR_OP) \
++    X(UMINUS) X(ASSIGN) X(ASSIGN_FAST) X(ASSIGN_FAST_FROMFP) X(ASSIGN_FROMFP) X(MOD) X(MOD_OP) X(SHR) X(SHL) \
++    X(SQR) X(MIN) X(MAX) X(MIN_FP) X(MAX_FP) X(ABS) X(SIGN) X(INVSQRT) \
++    X(FXCH) X(POP_FPSTACK) X(FCALL) X(BOOLTOFP) X(FPTOBOOL) X(FPTOBOOL_REV) \
++    X(CFUNC_1PDD) X(CFUNC_2PDD) X(CFUNC_2PDDS) X(MEGABUF) X(GMEGABUF) \
++    X(GENERIC1PARM) X(GENERIC2PARM) X(GENERIC3PARM) X(GENERIC1PARM_RETD) X(GENERIC2PARM_RETD) X(GENERIC2XPARM_RETD) X(GENERIC3PARM_RETD) \
++    X(USERSTACK_PUSH) X(USERSTACK_POP) X(USERSTACK_POPFAST) X(USERSTACK_PEEK) X(USERSTACK_PEEK_INT) X(USERSTACK_PEEK_TOP) X(USERSTACK_EXCH) \
++    X(DBG_GETSTACKPTR)
++
++enum {
++    BC_ZERO = 0,
++#define X(n) BC_##n,
++    YSFX_AOT_OPS(X)
++#undef X
++    BC_COUNT
++};
++
++const char *const s_opnames[BC_COUNT] = {
++    "?",
++#define X(n) #n,
++    YSFX_AOT_OPS(X)
++#undef X
++};
++
++// what follows the instruction word
++enum { OPR_NONE, OPR_JMP, OPR_DATA, OPR_INT, OPR_CODE, OPR_MATH, OPR_WTP, OPR_RAW };
++
++struct opinfo { int kind; int count; };
++
++opinfo operands_of(int op)
++{
++    switch (op) {
++    case BC_JMP_NC: case BC_JMP_IF_P1_Z: case BC_JMP_IF_P1_NZ:
++    case BC_LOOP_LOADCNT: case BC_LOOP_END: case BC_WHILE_END: case BC_WHILE_CHECK_RV:
++        return {OPR_JMP, 1};
++    case BC_MOV_FPTOP_DV: case BC_MOV_P1_DV: case BC_MOV_P2_DV: case BC_MOV_P3_DV:
++    case BC_POP_VALUE_TO_ADDR: case BC_COPY_VALUE_AT_P1_TO_ADDR: case BC_POP_FPSTACK_TO_PTR:
++        return {OPR_DATA, 1};
++    case BC__RESET_WTP:
++        return {OPR_WTP, 1};
++    case BC_MOVE_STACK: case BC_STORE_P1_TO_STACK_AT_OFFS:
++        return {OPR_INT, 1};
++    case BC_FCALL:
++        return {OPR_CODE, 1};
++    case BC_CFUNC_1PDD: case BC_CFUNC_2PDD: case BC_CFUNC_2PDDS:
++        return {OPR_MATH, 1};
++    case BC_GMEGABUF:
++    case BC_GENERIC1PARM: case BC_GENERIC2PARM: case BC_GENERIC3PARM:
++    case BC_GENERIC1PARM_RETD: case BC_GENERIC2PARM_RETD: case BC_GENERIC3PARM_RETD:
++        return {OPR_RAW, 2};
++    case BC_GENERIC2XPARM_RETD:
++    case BC_USERSTACK_PUSH: case BC_USERSTACK_POP: case BC_USERSTACK_POPFAST: case BC_USERSTACK_PEEK:
++        return {OPR_RAW, 3};
++    case BC_USERSTACK_PEEK_INT:
++        return {OPR_RAW, 4};
++    case BC_USERSTACK_PEEK_TOP: case BC_USERSTACK_EXCH:
++        return {OPR_RAW, 1};
++    default:
++        return {OPR_NONE, 0};
++    }
++}
++
++bool in_blocks(const llBlock *b, const void *p)
++{
++    for (; b; b = b->next) {
++        const char *data = (const char *)(b + 1);
++        if ((const char *)p >= data && (const char *)p < data + b->sizealloc)
++            return true;
++    }
++    return false;
++}
++
++struct dumper {
++    ysfx_t *fx = nullptr;
++    compileContext *ctx = nullptr;
++
++    std::unordered_map<const void *, std::string> var_names;
++    std::unordered_map<const void *, std::string> func_names;
++
++    // the dump, and the same with all that may differ between two machines taken out
++    std::string text;
++    uint64_t hash = UINT64_C(0xcbf29ce484222325);
++
++    // what the dump refers to by index
++    std::vector<double *> vars;
++    std::unordered_map<const void *, uint32_t> var_index;
++    std::unordered_map<const void *, uint32_t> cell_index;
++    std::vector<uintptr_t> raw;
++
++    std::string error;
++
++    void put(bool hashed, const char *format, ...)
++    {
++        char buf[256];
++        va_list ap;
++        va_start(ap, format);
++        int n = vsnprintf(buf, sizeof(buf), format, ap);
++        va_end(ap);
++        if (n < 0)
++            return;
++        if ((size_t)n >= sizeof(buf))
++            n = sizeof(buf) - 1;
++        text.append(buf, (size_t)n);
++        if (hashed) {
++            for (int i = 0; i < n; ++i) {
++                hash ^= (unsigned char)buf[i];
++                hash *= UINT64_C(0x100000001b3);
++            }
++        }
++    }
++
++    bool fail(const char *format, ...)
++    {
++        char buf[256];
++        va_list ap;
++        va_start(ap, format);
++        vsnprintf(buf, sizeof(buf), format, ap);
++        va_end(ap);
++        if (error.empty())
++            error = buf;
++        return false;
++    }
++
++    void collect_names()
++    {
++        NSEEL_VM_enumallvars(
++            ctx,
++            +[](const char *name, EEL_F *var, void *self) -> int {
++                ((dumper *)self)->var_names.emplace(var, name);
++                return 1;
++            },
++            this);
++        for (nseel_globalVarItem *g = nseel_globalreg_list; g; g = g->_next)
++            var_names.emplace(&g->data, std::string("_global.") + g->name);
++
++        for (int i = 0; functionType *f = nseel_enumFunctions(ctx, i); ++i) {
++            for (void *p : f->replptrs) {
++                if (p)
++                    func_names.emplace(p, f->name);
++            }
++        }
++        func_names.emplace((void *)(double (*)(double, double))&pow, "pow");
++    }
++
++    // an operand that is the address of a value
++    bool data(void *p, codeHandleType *h)
++    {
++        if ((uintptr_t)p < 0x10000) { // not an address: a count
++            put(true, " I%d", (int)(uintptr_t)p);
++            return true;
++        }
++
++        auto v = var_names.find(p);
++        if (v != var_names.end()) {
++            auto ins = var_index.emplace(p, (uint32_t)vars.size());
++            if (ins.second)
++                vars.push_back((double *)p);
++            put(false, " V%u", ins.first->second);
++            put(true, " V:%s", v->second.c_str());
++            return true;
++        }
++
++        const bool own = in_blocks(h->blocks_data, p);
++        if (!own && !in_blocks(ctx->ctx_pblocks, p))
++            return fail("operand %p is nothing known", p);
++
++        double value;
++        memcpy(&value, p, sizeof(value));
++
++        // the code's own values are its constants, and the parameters and
++        // locals of its functions; before anything has run, the latter are zero
++        if (own && value == 0) {
++            auto ins = cell_index.emplace(p, (uint32_t)cell_index.size());
++            put(true, " C%u", ins.first->second);
++            return true;
++        }
++
++        uint64_t bits;
++        memcpy(&bits, &value, sizeof(bits));
++        put(false, " K%016" PRIx64, bits);
++        // a constant computed at compile time can differ in its last bits
++        // from one math library to the next; an index or a count cannot
++        if (value == std::floor(value) && std::fabs(value) < 9e15)
++            put(true, " K:%" PRId64, (int64_t)value);
++        else
++            put(true, " K:~");
++        return true;
++    }
++
++    bool section(const char *kind, uint32_t index, NSEEL_CODEHANDLE code)
++    {
++        codeHandleType *h = (codeHandleType *)code;
++        if (!h || !h->code || h->code_size <= 0) {
++            put(true, "S %s %u empty\n", kind, index);
++            return true;
++        }
++        put(true, "S %s %u\n", kind, index);
++
++        struct block { const unsigned char *start; int size; };
++        std::vector<block> blocks;
++        std::unordered_map<const void *, uint32_t> block_index;
++        blocks.push_back({(const unsigned char *)h->code, h->code_size});
++
++        for (size_t bi = 0; bi < blocks.size(); ++bi) {
++            const unsigned char *start = blocks[bi].start;
++            const int size = blocks[bi].size; // of a function, unknown: it ends at its RET
++            put(true, "B %u\n", (unsigned)bi);
++
++            for (const unsigned char *p = start;;) {
++                if (size >= 0 && p >= start + size)
++                    break;
++
++                int op;
++                memcpy(&op, p, sizeof(op));
++                if (op <= BC_ZERO || op >= BC_COUNT)
++                    return fail("@%s: instruction %d is nothing known", kind, op);
++                put(true, "%d %s", (int)(p - start), s_opnames[op]);
++                p += sizeof(int);
++
++                const opinfo info = operands_of(op);
++                void *imm[4] = {};
++                if (info.kind == OPR_JMP || info.kind == OPR_INT) {
++                    int n;
++                    memcpy(&n, p, sizeof(n));
++                    p += sizeof(n);
++                    if (info.kind == OPR_JMP)
++                        put(true, " J%d", (int)(p - start) + n);
++                    else
++                        put(true, " I%d", n);
++                }
++                else {
++                    for (int i = 0; i < info.count; ++i) {
++                        memcpy(&imm[i], p, sizeof(void *));
++                        p += sizeof(void *);
++                    }
++                }
++
++                switch (info.kind) {
++                case OPR_DATA:
++                    if (!data(imm[0], h))
++                        return false;
++                    break;
++                case OPR_WTP:
++                    if (imm[0] != h->workTable)
++                        return fail("@%s: a work table that is not its own", kind);
++                    put(true, " X%u", (unsigned)raw.size());
++                    raw.push_back((uintptr_t)imm[0]);
++                    break;
++                case OPR_CODE: {
++                    auto ins = block_index.emplace(imm[0], (uint32_t)blocks.size());
++                    if (ins.second) {
++                        if (!in_blocks(h->blocks_code, imm[0]))
++                            return fail("@%s: a call out of its own code", kind);
++                        blocks.push_back({(const unsigned char *)imm[0], -1});
++                    }
++                    put(true, " B%u", ins.first->second);
++                    break;
++                }
++                case OPR_MATH: {
++                    auto f = func_names.find(imm[0]);
++                    if (f == func_names.end())
++                        return fail("@%s: a math function that is nothing known", kind);
++                    put(true, " M:%s", f->second.c_str());
++                    break;
++                }
++                case OPR_RAW: {
++                    for (int i = 0; i < info.count; ++i) {
++                        put(true, " X%u", (unsigned)raw.size());
++                        raw.push_back((uintptr_t)imm[i]);
++                    }
++                    // name the function, so that a different one is a different dump
++                    for (int i = info.count; i-- > 0;) {
++                        auto f = func_names.find(imm[i]);
++                        if (f != func_names.end()) {
++                            put(true, " F:%s", f->second.c_str());
++                            break;
++                        }
++                    }
++                    break;
++                }
++                }
++                put(true, "\n");
++
++                if (size < 0 && op == BC_RET)
++                    break;
++            }
++        }
++        return true;
++    }
++
++    bool run()
++    {
++        if (!fx->code.compiled)
++            return fail("not compiled");
++        ctx = (compileContext *)fx->vm.get();
++        collect_names();
++
++        for (uint32_t i = 0; i < (uint32_t)fx->code.init.size(); ++i) {
++            if (!section("init", i, fx->code.init[i].get()))
++                return false;
++        }
++        return section("slider", 0, fx->code.slider.get()) &&
++               section("block", 0, fx->code.block.get()) &&
++               section("sample", 0, fx->code.sample.get());
++    }
++
++    std::string header() const
++    {
++        std::string head;
++        char buf[256];
++        snprintf(buf, sizeof(buf), "M %s %016" PRIx64 " %u %u %u %u\n",
++                 ysfx::path_file_name(fx->source.main_file_path.c_str()).c_str(), hash,
++                 (unsigned)vars.size(), (unsigned)cell_index.size(), (unsigned)raw.size(),
++                 (unsigned)fx->code.init.size());
++        head += buf;
++        for (size_t i = 0; i < vars.size(); ++i) {
++            snprintf(buf, sizeof(buf), "V %u %s\n", (unsigned)i, var_names.at(vars[i]).c_str());
++            head += buf;
++        }
++        return head;
++    }
++};
++} // namespace
++
++char *ysfx_aot_dump(ysfx_t *fx, uint64_t *hash)
++{
++    dumper d;
++    d.fx = fx;
++    if (!d.run()) {
++        ysfx_logf(*fx->config, ysfx_log_error, "aot: %s", d.error.c_str());
++        return nullptr;
++    }
++    if (hash)
++        *hash = d.hash;
++    const std::string all = d.header() + d.text;
++    char *text = (char *)malloc(all.size() + 1);
++    if (text)
++        memcpy(text, all.c_str(), all.size() + 1);
++    return text;
++}
++
++void ysfx_aot_bind(ysfx_t *fx)
++{
++    const std::string name = ysfx::path_file_name(fx->source.main_file_path.c_str());
++    const ysfx_aot_module_t *mod = nullptr;
++    {
++        std::lock_guard<std::mutex> lock{s_modules_mutex};
++        for (const ysfx_aot_module_t *m : s_modules) {
++            if (name == m->name)
++                mod = m;
++        }
++    }
++    if (!mod)
++        return;
++
++    if (const char *off = getenv("YSFX_AOT")) {
++        if (!strcmp(off, "0"))
++            return;
++    }
++
++    dumper d;
++    d.fx = fx;
++    if (!d.run()) {
++        ysfx_logf(*fx->config, ysfx_log_warning, "%s: interpreted, cannot read its code: %s", name.c_str(), d.error.c_str());
++        return;
++    }
++    if (d.hash != mod->hash || d.vars.size() != mod->num_vars || d.cell_index.size() != mod->num_cells ||
++        d.raw.size() != mod->num_raw || fx->code.init.size() != mod->num_init) {
++        ysfx_logf(*fx->config, ysfx_log_warning, "%s: interpreted, the translated code is of another version", name.c_str());
++        return;
++    }
++
++    std::unique_ptr<ysfx_aot_state_t> st{new ysfx_aot_state_t};
++    st->mod = mod;
++    st->vars = std::move(d.vars);
++    st->cells.assign(d.cell_index.size() + 1, 0.0);
++    st->raw = std::move(d.raw);
++    st->raw.push_back(0);
++    st->vars.push_back(nullptr);
++    st->inst.v = st->vars.data();
++    st->inst.c = st->cells.data();
++    st->inst.x = st->raw.data();
++    st->inst.ram = ((compileContext *)fx->vm.get())->ram_state->blocks;
++    fx->code.aot = std::move(st);
++}
++
++#endif // defined(EEL_TARGET_PORTABLE)
+diff --git a/sources/ysfx_aot.hpp b/sources/ysfx_aot.hpp
+new file mode 100644
+index 0000000..8c56897
+--- /dev/null
++++ b/sources/ysfx_aot.hpp
+@@ -0,0 +1,18 @@
++// Ahead-of-time compiled JSFX: see ysfx_aot.h.
++
++#pragma once
++#include "ysfx_aot.h"
++#include <vector>
++
++// a module bound to one compiled JSFX
++struct ysfx_aot_state_t {
++    const ysfx_aot_module_t *mod = nullptr;
++    ysfx_aot_inst_t inst{};
++    std::vector<double *> vars;
++    std::vector<double> cells;
++    std::vector<uintptr_t> raw;
++};
++
++// At the end of a successful compile: run a registered module in place of the
++// interpreter, if there is one made from this very code.
++void ysfx_aot_bind(ysfx_t *fx);
