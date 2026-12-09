@@ -1,5 +1,7 @@
 # LMS Rig — included from ysfx's cmake.plugin.txt when LMS_RIG_DIR is set.
-#   cmake -B build -DLMS_RIG_DIR=$HOME/lms-rig && cmake --build build --target lms_rig_Standalone
+#   cmake -B build -DLMS_RIG_DIR=$HOME/lms-rig -DYSFX_PORTABLE=ON && cmake --build build --target lms_rig_Standalone
+# -DYSFX_PORTABLE=ON is the build that ships: the JSFX translated to C++ and
+# compiled in (below), no JIT. Without it EEL2's JIT compiles them as they load.
 
 juce_add_plugin(lms_rig
     PLUGIN_CODE "Lrig"
@@ -52,8 +54,8 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_compile_definitions(lms_rig PUBLIC "JUCE_JACK=1")
 endif()
 
-# Without the EEL2 JIT (-DYSFX_PORTABLE=ON, as iOS requires) the JSFX are
-# translated to C++ here and linked in: aot/jsfx_dump writes out the bytecode
+# Without the EEL2 JIT (-DYSFX_PORTABLE=ON: the build that ships, and the only
+# one iOS allows) the JSFX are translated to C++ here and linked in: aot/jsfx_dump writes out the bytecode
 # each one compiles to, aot/jsfx_gen.py turns that into a source file. The
 # interpreter is some five times slower than the JIT, the translation faster
 # than both.
@@ -104,6 +106,19 @@ if(YSFX_PORTABLE)
     endif()
     target_link_libraries(lms_rig PRIVATE lms_rig_aot_code)
     target_compile_definitions(lms_rig PUBLIC "LMS_RIG_AOT=1")
+endif()
+
+# jsfx_check runs the JSFX without a window and prints a hash of what each puts
+# out: the same from the JIT and from the translation, and (with the
+# translation) an error if a JSFX is not running it. No JUCE in it.
+if(NOT CMAKE_CROSSCOMPILING)
+    add_executable(jsfx_check "${LMS_RIG_DIR}/aot/jsfx_check.cpp")
+    target_link_libraries(jsfx_check PRIVATE ysfx::ysfx)
+    set_target_properties(jsfx_check PROPERTIES CXX_STANDARD 17)
+    if(YSFX_PORTABLE)
+        target_link_libraries(jsfx_check PRIVATE lms_rig_aot_code)
+        target_compile_definitions(jsfx_check PRIVATE "LMS_RIG_AOT=1")
+    endif()
 endif()
 
 target_include_directories(lms_rig
