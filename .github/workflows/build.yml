@@ -6,6 +6,13 @@ on:
     branches: [master]
     tags: ["v*"]
 
+# The Mac build is signed with the Developer ID and notarized when these
+# secrets are there (without them it is left unsigned, as before):
+#   MACOS_CERTIFICATE_P12        the "Developer ID Application" certificate and its key, exported as .p12, in base64
+#   MACOS_CERTIFICATE_PASSWORD   the password the .p12 was exported with
+#   APPLE_API_KEY_P8             an App Store Connect API key (the text of the AuthKey_XXXX.p8 file)
+#   APPLE_API_KEY_ID             that key's ID
+#   APPLE_API_ISSUER_ID          the issuer ID shown above the keys
 permissions:
   contents: write
 
@@ -65,6 +72,42 @@ jobs:
           cmake --build build --config Release -j 4 --target lms_rig_Standalone
           cmake --build build --config Release -j 4 --target lms_rig_VST3
 
+      - name: The signing certificate, if there is one (macOS)
+        if: runner.os == 'macOS'
+        env:
+          P12: ${{ secrets.MACOS_CERTIFICATE_P12 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          API_KEY: ${{ secrets.APPLE_API_KEY_P8 }}
+          API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          if [ -z "$P12" ]; then
+              echo "No certificate: the Mac build is not signed."
+              exit 0
+          fi
+          # A keychain of this run's own, holding the certificate, that codesign may use without asking.
+          KEYCHAIN="$RUNNER_TEMP/signing.keychain-db"
+          PASS=$(uuidgen)
+          echo "$P12" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$PASS" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$PASS" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/certificate.p12" -P "$P12_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN"
+          security set-key-partition-list -S apple-tool:,apple: -k "$PASS" "$KEYCHAIN" >/dev/null
+          security list-keychains -d user -s "$KEYCHAIN" login.keychain-db
+          rm "$RUNNER_TEMP/certificate.p12"
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" | grep -o '"Developer ID Application[^"]*"' | head -1 | tr -d '"')
+          test -n "$IDENTITY" || { echo "The .p12 holds no Developer ID Application certificate."; exit 1; }
+          echo "MACOS_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          if [ -n "$API_KEY" ]; then
+              printf '%s\n' "$API_KEY" > "$RUNNER_TEMP/AuthKey.p8"
+              echo "APPLE_API_KEY_PATH=$RUNNER_TEMP/AuthKey.p8" >> "$GITHUB_ENV"
+              echo "APPLE_API_KEY_ID=$API_KEY_ID" >> "$GITHUB_ENV"
+              echo "APPLE_API_ISSUER_ID=$API_ISSUER_ID" >> "$GITHUB_ENV"
+          else
+              echo "No App Store Connect key: signed, but not notarized."
+          fi
+
       - name: Package
         shell: bash
         run: |
@@ -72,6 +115,29 @@ jobs:
           mkdir "$out"
           cp -R build/lms_rig_artefacts/Release/Standalone/* "$out/"
           cp -R build/lms_rig_artefacts/Release/VST3/* "$out/"
+          if [ "$RUNNER_OS" = macOS ] && [ -n "$MACOS_SIGN_IDENTITY" ]; then
+              # The app (with what it is entitled to: see macos.entitlements) and the plugin, with the hardened runtime.
+              codesign --force --options runtime --timestamp --entitlements macos.entitlements --sign "$MACOS_SIGN_IDENTITY" "$out/LMS Rig.app"
+              codesign --force --options runtime --timestamp --sign "$MACOS_SIGN_IDENTITY" "$out/LMS Rig.vst3"
+              codesign --verify --deep --strict --verbose=2 "$out/LMS Rig.app" "$out/LMS Rig.vst3"
+              echo "Signed as: $MACOS_SIGN_IDENTITY"
+          fi
+          if [ "$RUNNER_OS" = macOS ] && [ -n "$APPLE_API_KEY_PATH" ]; then
+              # Apple looks the two over (a zip is what it is sent); what it says is stapled to each, and they are zipped again.
+              ditto -c -k --keepParent "$out" "$RUNNER_TEMP/notarize.zip"
+              xcrun notarytool submit "$RUNNER_TEMP/notarize.zip" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" \
+                  --issuer "$APPLE_API_ISSUER_ID" --wait 2>&1 | tee "$RUNNER_TEMP/notary.log"
+              if ! grep -q "status: Accepted" "$RUNNER_TEMP/notary.log"; then
+                  id=$(sed -n 's/^ *id: *//p' "$RUNNER_TEMP/notary.log" | head -1)
+                  [ -z "$id" ] || xcrun notarytool log "$id" --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY_ID" --issuer "$APPLE_API_ISSUER_ID" || true
+                  echo "Apple did not notarize it."
+                  exit 1
+              fi
+              xcrun stapler staple "$out/LMS Rig.app"
+              xcrun stapler staple "$out/LMS Rig.vst3"
+              spctl --assess --type execute --verbose=2 "$out/LMS Rig.app"
+              echo "Notarized."
+          fi
           case "$RUNNER_OS" in
             macOS)   ditto -c -k --keepParent "$out" "$out.zip" ;;          # keeps exec bits + bundle metadata
             Windows) 7z a "$out.zip" "$out" > /dev/null ;;
