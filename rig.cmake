@@ -3,6 +3,9 @@
 # -DYSFX_PORTABLE=ON is the build that ships: the JSFX translated to C++ and
 # compiled in (below), no JIT. Without it EEL2's JIT compiles them as they load.
 
+# (Windows hands it over with backslashes, which CMake reads as escapes.)
+file(TO_CMAKE_PATH "${LMS_RIG_DIR}" LMS_RIG_DIR)
+
 juce_add_plugin(lms_rig
     PLUGIN_CODE "Lrig"
     PLUGIN_MANUFACTURER_CODE "LMSx"
